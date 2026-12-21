@@ -4,6 +4,7 @@
 #include <time.h>
 #include <string.h>
 
+
 typedef enum allocator_fit_mode
 {
     ALLOCATOR_FIT_MODE_FIRST,
@@ -275,7 +276,9 @@ int allocator_dump(
     {
         // TODO: читы))0)0
         current_block_size = *get_ancillary_block_size_addr(current_from_all_list);
-        block_dump_callback(custom_manager, (void *)((char *)current_from_all_list - (char *)custom_manager + get_occupied_block_meta_size()), current_block_size, current_from_all_list == current_from_ancillary_list
+        block_dump_callback(custom_manager, 
+            (void *)((char *)current_from_all_list - (char *)custom_manager + get_occupied_block_meta_size()), 
+            current_block_size, current_from_all_list == current_from_ancillary_list
             ? ALLOCATOR_BLOCK_STATE_ANCILLARY
             : ALLOCATOR_BLOCK_STATE_OCCUPIED);
         if (current_from_all_list == current_from_ancillary_list)
@@ -291,7 +294,19 @@ int allocator_set_fit_mode(
     allocator_context target,
     allocator_fit_mode to_set)
 {
+    if (target == NULL)
+    {
+        return 1;
+    }
 
+    if (to_set < 0 || to_set > 2)
+    {
+        return 5;
+    }
+
+    *get_sorted_list_allocator_fit_mode_addr(target) = to_set;
+
+    return 0;
 }
 
 int lection()
@@ -406,7 +421,8 @@ static void allocator_sorted_list_deallocate(
     cntxt = (allocator_context)buffer;
     blck = (allocator_block)to_deallocate;
 
-    if (to_deallocate < (char *)cntxt + get_sorted_list_allocator_meta_size() + get_occupied_block_meta_size() || to_deallocate >(char *)cntxt + get_sorted_list_allocator_meta_size() + *get_sorted_list_allocator_full_size(cntxt))
+    if (to_deallocate < (char *)cntxt + get_sorted_list_allocator_meta_size() + get_occupied_block_meta_size() 
+        || to_deallocate >(char *)cntxt + get_sorted_list_allocator_meta_size() + *get_sorted_list_allocator_full_size(cntxt))
     {
         return;
     }
@@ -502,6 +518,176 @@ int macro_brackets_demo()
     return 0;
 }
 
+#pragma region LABA
+
+typedef struct Person Person;
+struct Person
+{
+    unsigned int id;
+    char name[11];
+    char surname[16];
+    char birthday[11];
+};
+
+typedef struct DynamicArray DynamicArray;
+struct DynamicArray
+{
+    Person * buffer;
+    size_t capacity;
+    size_t size;
+    allocator_context context;
+};
+
+int dynamic_array_init(DynamicArray *array, allocator_context context, size_t initial_capacity)
+{
+    if(array == NULL) return 2;
+    if(context == NULL) return 3;
+    allocator_block new_block;
+    int err = allocator_malloc(context, sizeof(Person)*initial_capacity,&new_block);
+    if (err!=0) return err;
+    if(new_block == NULL) return 4;
+    array->buffer = new_block;
+    array->capacity = initial_capacity;
+    array->size = 0;
+    array->context = context;
+    return 0;
+}
+
+int dynamic_array_resize(DynamicArray*array)
+{
+    if(array == NULL) return 2;
+    if(array->context == NULL) return 3;
+    allocator_block new_block;
+    size_t new_capacity = array->capacity>0 ? array->capacity*2 : 2;
+    int err = allocator_malloc(array->context, sizeof(Person)*(new_capacity),&new_block);
+    if (err!=0) return err;
+    if (new_block == NULL) return 4;
+    memcpy(new_block,array->buffer, sizeof(Person)*(array->size));
+    allocator_block old_block = array->buffer;
+    err = allocator_free(array->context, &old_block);
+    if (err!=0) return err;
+    array->capacity = new_capacity;
+    array->buffer = new_block;
+    return 0;
+}
+
+int compare_birthday(const Person *first, const Person *second)
+{
+    const char *f = first->birthday, *s = second->birthday;
+    int y = strcmp(f+6, s+6);
+    if (y != 0) return y;
+    int m = strcmp(f+3, s+3);
+    if (m != 0) return m;
+    int d = strcmp(f, s);
+    return d;
+}
+
+int dynamic_array_add(DynamicArray *array, const Person *person)
+{
+    if (array == NULL || person == NULL) return 2;
+
+    Person value = *person;
+    if (array->size == array->capacity)
+    {
+        int err = dynamic_array_resize(array);
+        if (err != 0) return err;
+    }
+
+    size_t i = 0;
+    while (i < array->size && compare_birthday(&value, &array->buffer[i]) >= 0)
+    {
+        i++;
+    }
+    if (i < array->size)
+    {
+        memmove(array->buffer + i + 1, array->buffer + i, (array->size - i) * sizeof(Person));
+    }
+    array->buffer[i] = value;
+    array->size++;
+    return 0;
+}
+
+int dynamic_array_remove(DynamicArray *array, unsigned int id)
+{
+    if (array == NULL) return 2;
+
+    size_t kept = 0;
+    for (size_t i = 0; i < array->size; i++)
+    {
+        if (array->buffer[i].id != id)
+        {
+            if (kept != i) array->buffer[kept] = array->buffer[i];
+            kept++;
+        }
+    }
+    array->size = kept;
+    return 0;
+}
+
+static void dynamic_array_print(const Person *person)
+{
+    printf("id: %u,\tname: %s,\tsurname: %s,\tbirthday: %s\n", person->id, person->name, person->surname, person->birthday);
+}
+
+int dynamic_array_print_all(const DynamicArray *array)
+{
+    if (array == NULL) return 2;
+
+    for (size_t i = 0; i < array->size; i++)
+    {
+        dynamic_array_print(&array->buffer[i]);
+    }
+    return 0;
+}
+
+int dynamic_array_deinit(DynamicArray *array)
+{
+    if (array == NULL) return 2;
+
+    int err = allocator_free(array->context, (allocator_block*)(&array->buffer));
+    *array = (DynamicArray){0};
+    return err;
+}
+
+int execute_commands_from_file(DynamicArray *array, const char *file_name)
+{
+    if (array == NULL) return 2;
+    
+    FILE *file = fopen(file_name, "r");
+    if (file == NULL) return 3;
+
+    char command[7];
+    while (fscanf(file, "%6s", command) == 1)
+    {
+        if (strcmp(command, "add")==0)
+        {
+            Person new_person;
+            fscanf(file, "%u %10s %15s %10s", &new_person.id, new_person.name, new_person.surname, new_person.birthday);
+            int err = dynamic_array_add(array, &new_person);
+            if (err!=0) 
+            {
+                fclose(file);
+                return err;
+            }
+        }
+        else if(strcmp(command, "remove")==0)
+        {
+            unsigned int id;
+            fscanf(file, "%u", &id);
+            dynamic_array_remove(array, id);
+        }
+    }
+    if (ferror(file))
+    {
+        fclose(file);
+        return 1;
+    }
+    fclose(file);
+    return 0;
+}
+
+#pragma endregion
+
 int main()
 {
     //return macro_brackets_demo();
@@ -539,7 +725,7 @@ int main()
     allocator_dump(cntxt, block_dump_callback_demo);
     printf("\n");
 
-    for (iteration = 1; iteration <= 10'000; ++iteration)
+    for (iteration = 1; iteration <= 10000; ++iteration)
     {
         printf("ITERATION #%06zu: ", iteration);
         switch (rand() % 2)
