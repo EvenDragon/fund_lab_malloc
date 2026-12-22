@@ -3,6 +3,9 @@
 #include <stddef.h>
 #include <time.h>
 #include <string.h>
+#include <errno.h>
+#include <stdint.h>
+#include <inttypes.h>
 
 
 typedef enum allocator_fit_mode
@@ -23,20 +26,23 @@ typedef enum allocator_block_state
 
 typedef void *allocator_context;
 typedef void *allocator_block;
+
+int allocator_free(allocator_context context, allocator_block *to_deallocate);
 // TODO: препад нисмог в тз((9(9
 // typedef void const *allocator_block_const;
 
 static size_t get_sorted_list_allocator_meta_size()
 {
-    return sizeof(allocator_context) // откуда взяли память под текущий контекст
+    size_t size = sizeof(allocator_context) // откуда взяли память под текущий контекст
         + sizeof(void *) // указатель на начало списка свободных блоков
         + sizeof(allocate_implementation) // что же это???!?
         + sizeof(deallocate_implementation) // что же это???!? (2)
         + sizeof(allocator_fit_mode) // режим подходящего
         + sizeof(size_t); // размер доступной для выделения памяти
+    return (size + sizeof(size_t) - 1) / sizeof(size_t) * sizeof(size_t);
 }
 
-#pragma region COMMON META
+// region COMMON META
 
 // int *p = ...;
 // a = *p; - read
@@ -73,12 +79,12 @@ static allocator_fit_mode *get_sorted_list_allocator_fit_mode_addr(allocator_con
 
 static size_t *get_sorted_list_allocator_full_size(allocator_context target_manager)
 {
-    return (size_t *)(get_sorted_list_allocator_fit_mode_addr(target_manager) + 1);
+    return (size_t *)((char *)target_manager + get_sorted_list_allocator_meta_size() - sizeof(size_t));
 }
 
-#pragma endregion
+// endregion
 
-#pragma region ANCILLARY BLOCK
+// region ANCILLARY BLOCK
 
 static size_t get_ancillary_block_meta_size()
 {
@@ -98,9 +104,9 @@ static void **get_ancillary_block_next_block_addr_addr(
     return (void **)(get_ancillary_block_size_addr(block) + 1);
 }
 
-#pragma endregion
+// endregion
 
-#pragma region OCCUPIED BLOCK
+// region OCCUPIED BLOCK
 
 static size_t get_occupied_block_meta_size()
 {
@@ -119,7 +125,7 @@ static allocator_context *get_occupied_block_owning_allocator(
     return (allocator_context *)(get_occupied_block_size_addr(block) + 1);
 }
 
-#pragma endregion
+// endregion
 
 int allocator_init(
     allocator_context init_context, // откуда выделяем
@@ -146,7 +152,8 @@ int allocator_init(
         return 3;
     }
 
-    if (available_space_size < get_ancillary_block_meta_size())
+    if (available_space_size < get_ancillary_block_meta_size()
+        || available_space_size > SIZE_MAX - get_sorted_list_allocator_meta_size())
     {
         return 4;
     }
@@ -201,7 +208,7 @@ int allocator_deinit(
     }
     else
     {
-        allocator_free(parent, to_deinit);
+        return allocator_free(parent, to_deinit);
     }
 
     return 0;
@@ -250,7 +257,7 @@ int allocator_free(
 int allocator_dump(
     allocator_context const custom_manager,
     void (*block_dump_callback)(
-        allocator_context const *custom_manager,
+        allocator_context const custom_manager,
         void const *block_local_address_shift,
         size_t block_size,
         allocator_block_state block_state))
@@ -270,14 +277,14 @@ int allocator_dump(
     }
 
     current_from_ancillary_list = *get_sorted_list_allocator_first_block_addr_addr(custom_manager);
-    current_from_all_list = (char *)custom_manager + get_sorted_list_allocator_meta_size();
+    char *first_block = (char *)custom_manager + get_sorted_list_allocator_meta_size();
+    current_from_all_list = first_block;
 
-    while (current_from_all_list != (char *)custom_manager + get_sorted_list_allocator_meta_size() + *get_sorted_list_allocator_full_size(custom_manager))
+    while (current_from_all_list != first_block + *get_sorted_list_allocator_full_size(custom_manager))
     {
-        // TODO: читы))0)0
         current_block_size = *get_ancillary_block_size_addr(current_from_all_list);
-        block_dump_callback(custom_manager, 
-            (void *)((char *)current_from_all_list - (char *)custom_manager + get_occupied_block_meta_size()), 
+        uintptr_t offset = (uintptr_t)((char *)current_from_all_list - first_block);
+        block_dump_callback(custom_manager, (void const *)offset,
             current_block_size, current_from_all_list == current_from_ancillary_list
             ? ALLOCATOR_BLOCK_STATE_ANCILLARY
             : ALLOCATOR_BLOCK_STATE_OCCUPIED);
@@ -288,6 +295,8 @@ int allocator_dump(
 
         current_from_all_list = (char *)current_from_all_list + get_ancillary_block_meta_size() + current_block_size;
     }
+
+    return 0;
 }
 
 int allocator_set_fit_mode(
@@ -305,33 +314,6 @@ int allocator_set_fit_mode(
     }
 
     *get_sorted_list_allocator_fit_mode_addr(target) = to_set;
-
-    return 0;
-}
-
-int lection()
-{
-    // typedef struct list_item
-    // {
-    //     int data;
-    //     struct list_item *next;
-    // } list_item;
-
-    void *block_with_meta = malloc(100);
-    // size == 67, next = 0x12345678
-    if (!block_with_meta)
-    {
-        // TODO: handle
-    }
-
-    *((size_t *)block_with_meta) = 67;
-    *((void **)(((size_t *)block_with_meta) + 1)) = 0x1234567;
-
-    //  _size_next_________________________________________________
-    // |  67       |                                                 |
-    //  ^
-    //  |
-    //  block_with_meta
 
     return 0;
 }
@@ -376,9 +358,15 @@ static void *allocator_sorted_list_allocate(
         return NULL;
     }
 
-    if (*get_ancillary_block_size_addr(to_allocate_from) - block_size < get_ancillary_block_meta_size())
+    // После строки заголовок следующего блока должен оставаться выровненным.
+    size_t padding = (sizeof(size_t) - block_size % sizeof(size_t)) % sizeof(size_t);
+    if (*get_ancillary_block_size_addr(to_allocate_from) - block_size < get_ancillary_block_meta_size() + padding)
     {
         block_size = *get_ancillary_block_size_addr(to_allocate_from);
+    }
+    else
+    {
+        block_size += padding;
     }
 
     if (block_size == *get_ancillary_block_size_addr(to_allocate_from))
@@ -421,8 +409,10 @@ static void allocator_sorted_list_deallocate(
     cntxt = (allocator_context)buffer;
     blck = (allocator_block)to_deallocate;
 
-    if (to_deallocate < (char *)cntxt + get_sorted_list_allocator_meta_size() + get_occupied_block_meta_size() 
-        || to_deallocate >(char *)cntxt + get_sorted_list_allocator_meta_size() + *get_sorted_list_allocator_full_size(cntxt))
+    uintptr_t start = (uintptr_t)cntxt + get_sorted_list_allocator_meta_size();
+    uintptr_t address = (uintptr_t)to_deallocate;
+    if (address < start + get_occupied_block_meta_size()
+        || address >= start + *get_sorted_list_allocator_full_size(cntxt))
     {
         return;
     }
@@ -496,14 +486,14 @@ static void allocator_sorted_list_deallocate(
 }
 
 void block_dump_callback_demo(
-    allocator_context const *custom_manager,
+    allocator_context const custom_manager,
     void const *block_local_address_shift,
     size_t block_size,
     allocator_block_state block_state)
 {
-    printf("%c%zu|", block_state == ALLOCATOR_BLOCK_STATE_ANCILLARY
-        ? 'A'
-        : 'O', block_size);
+    (void)custom_manager;
+    (void)block_state;
+    printf("[0x%" PRIxPTR "|%zu]\n", (uintptr_t)block_local_address_shift, block_size);
 }
 
 #define MAX_BLOCKS_COUNT (100)
@@ -518,7 +508,7 @@ int macro_brackets_demo()
     return 0;
 }
 
-#pragma region LABA
+// region LABA
 
 typedef struct Person Person;
 struct Person
@@ -626,7 +616,7 @@ int dynamic_array_remove(DynamicArray *array, unsigned int id)
 
 static void dynamic_array_print(const Person *person)
 {
-    printf("id: %u,\tname: %s,\tsurname: %s,\tbirthday: %s\n", person->id, person->name, person->surname, person->birthday);
+    printf("id: %u\tname: %s\tsurname: %s\tbirthday: %s\n", person->id, person->name, person->surname, person->birthday);
 }
 
 int dynamic_array_print_all(const DynamicArray *array)
@@ -644,9 +634,11 @@ int dynamic_array_deinit(DynamicArray *array)
 {
     if (array == NULL) return 2;
 
-    int err = allocator_free(array->context, (allocator_block*)(&array->buffer));
+    allocator_block block = array->buffer;
+    int err = allocator_free(array->context, &block);
+    if (err != 0) return err;
     *array = (DynamicArray){0};
-    return err;
+    return 0;
 }
 
 int execute_commands_from_file(DynamicArray *array, const char *file_name)
@@ -662,7 +654,12 @@ int execute_commands_from_file(DynamicArray *array, const char *file_name)
         if (strcmp(command, "add")==0)
         {
             Person new_person;
-            fscanf(file, "%u %10s %15s %10s", &new_person.id, new_person.name, new_person.surname, new_person.birthday);
+            if (fscanf(file, "%u %10s %15s %10s", &new_person.id, new_person.name,
+                       new_person.surname, new_person.birthday) != 4)
+            {
+                fclose(file);
+                return 1;
+            }
             int err = dynamic_array_add(array, &new_person);
             if (err!=0) 
             {
@@ -673,7 +670,11 @@ int execute_commands_from_file(DynamicArray *array, const char *file_name)
         else if(strcmp(command, "remove")==0)
         {
             unsigned int id;
-            fscanf(file, "%u", &id);
+            if (fscanf(file, "%u", &id) != 1)
+            {
+                fclose(file);
+                return 1;
+            }
             dynamic_array_remove(array, id);
         }
     }
@@ -686,131 +687,117 @@ int execute_commands_from_file(DynamicArray *array, const char *file_name)
     return 0;
 }
 
-#pragma endregion
-
-int main()
+static int allocate_prime_numbers(allocator_block *primes_block, unsigned int count, allocator_context cntxt)
 {
-    //return macro_brackets_demo();
+    int err = allocator_malloc(cntxt, sizeof(int)*count, primes_block);
+    if (err != 0) return err;
+    if (*primes_block == NULL) return 4;
 
-    allocator_context cntxt, cntxt2;
-    allocator_block block_to_deallocate_address;
-    size_t block_idx, block_size, iteration;
-    allocator_block allocated_blocks[MAX_BLOCKS_COUNT];
-    size_t allocated_blocks_count = 0;
-
-    // {-50...100} -> {0..150}
-    // 
-    // int a = -50;
-    // int b = 100;
-    // int i;
-    // 
-    // for (i = 0; i < 100; ++i)
-    // {
-    //     // {a...b}
-    //     printf("%d ", rand() % (b - a + 1) + a); // {0..RAND_MAX}
-    // }
-    // return 0;
-
-    //
-    // allocator_free(cntxt, &demo);
-
-    srand((unsigned)time(NULL));
-    memset(allocated_blocks, 0, sizeof(allocator_block) * MAX_BLOCKS_COUNT);
-
-    allocator_init(NULL, &cntxt, allocator_sorted_list_allocate, allocator_sorted_list_deallocate, 5267, ALLOCATOR_FIT_MODE_FIRST);
-    //allocator_init(cntxt, &cntxt2, allocator_sorted_list_allocate, //allocator_sorted_list_deallocate, 1600, ALLOCATOR_FIT_MODE_BEST);
-    //void *allocated_block = (char *)cntxt2 + get_sorted_list_allocator_meta_size() + get_occupied_block_meta_size();
-
-    printf("ALLOCATOR INITIAL STATE DUMP:\n\t|");
-    allocator_dump(cntxt, block_dump_callback_demo);
-    printf("\n");
-
-    for (iteration = 1; iteration <= 10000; ++iteration)
+    int *primes = *primes_block;
+    int i = 2;
+    unsigned int prime_count = 0;
+    while(prime_count<count)
     {
-        printf("ITERATION #%06zu: ", iteration);
-        switch (rand() % 2)
+        int flag = 0;
+        for (unsigned int j = 0; j < prime_count; j++)
         {
-        case 0: // allocate
-            if (allocated_blocks_count == MAX_BLOCKS_COUNT)
+            if(i%primes[j]==0)
             {
-                printf("MAX BLOCKS (COUNT == %d) ALREADY ALLOCATED!!1!1\n", MAX_BLOCKS_COUNT);
+                flag = 1;
+                break;
             }
-            else
-            {
-                allocator_malloc(cntxt, block_size = rand() % (MAX_BLOCK_SIZE - MIN_BLOCK_SIZE + 1) + MIN_BLOCK_SIZE, allocated_blocks + allocated_blocks_count);
-                printf("ALLOCATION FOR %zu BYTES %s\n", block_size, (allocated_blocks[allocated_blocks_count] == NULL
-                    ? "FAILED!!1!1"
-                    : "SUCCEEDED."));
-                if (allocated_blocks[allocated_blocks_count] != NULL)
-                {
-                    ++allocated_blocks_count;
-                }
-            }
-            break;
-        case 1: // deallocate
-            if (allocated_blocks_count == 0)
-            {
-                printf("CAN'T DEALLOCATE BLOCK THAT DOESN'T EXIST!!1!1\n");
-            }
-            else
-            {
-                block_to_deallocate_address = allocated_blocks[block_idx = rand() % allocated_blocks_count];
-                if (allocator_free(cntxt, allocated_blocks + block_idx) == 0)
-                {
-                    printf("DEALLOCATED BLOCK (IDX = %zu) BY ADDRESS == 0x%p\n", block_idx, block_to_deallocate_address);
-                }
-                else
-                {
-                    printf("BLOCK (IDX = %zu) BY ADDRESS == 0x%p\n", block_idx, block_to_deallocate_address);
-                }
-
-                memcpy(allocated_blocks + block_idx, allocated_blocks + block_idx + 1, sizeof(allocator_block) * (allocated_blocks_count - block_idx - 1));
-                --allocated_blocks_count;
-            }
-            break;
+        }
+        if(flag == 0)
+        {
+            primes[prime_count++] = i;
         }
 
-        printf("DUMP AFTER ITERATION #%zu:\n\t|", iteration);
-        allocator_dump(cntxt, block_dump_callback_demo);
-        printf("\n");
+        i++;
+    }
+    return 0;
+}
+
+// endregion
+
+int main(int argc, char *argv[])
+{
+
+    if(argc != 4)
+    {
+        printf("You must enter SIZE, MODE and FILENAME");
+        return 2;
     }
 
-    printf("DEALLOCATION OF ALL LEFT BLOCKS:\n");
-    while (allocated_blocks_count != 0)
+    allocator_fit_mode mode;
+    if (strcmp(argv[2], "first") == 0)
+        mode = ALLOCATOR_FIT_MODE_FIRST;
+    else if(strcmp(argv[2], "best") == 0)
+        mode = ALLOCATOR_FIT_MODE_BEST;
+    else if(strcmp(argv[2], "worst") == 0)
+        mode = ALLOCATOR_FIT_MODE_WORST;
+    else
     {
-        block_to_deallocate_address = allocated_blocks[block_idx = rand() % allocated_blocks_count];
-        if (allocator_free(cntxt, allocated_blocks + block_idx) == 0)
-        {
-            printf("DEALLOCATED BLOCK (IDX = %zu) BY ADDRESS == 0x%p\n", block_idx, block_to_deallocate_address);
-        }
-        else
-        {
-            printf("BLOCK (IDX = %zu) BY ADDRESS == 0x%p\n", block_idx, block_to_deallocate_address);
-        }
-
-        memcpy(allocated_blocks + block_idx, allocated_blocks + block_idx + 1, sizeof(allocator_block) *(allocated_blocks_count - block_idx - 1));
-        --allocated_blocks_count;
-
-        printf("DUMP AFTER DEALLOCATION:\n\t|");
-        allocator_dump(cntxt, block_dump_callback_demo);
-        printf("\n");
+        puts("Unknown MODE");
+        return 2;
     }
-    
-    //while (demo != NULL)
-    //{
-    //    allocator_malloc(cntxt2, 0, &demo);
-    //    printf("ALLOCATED BLOCK #%02d PLACED AT ADDR = 0x%p == 0x%p\n", block_id, //demo, allocated_block);
-    //    allocated_block = (char *)allocated_block + 0 + /get_occupied_block_meta_size/();
-    //
-    //    ++block_id;
-    //}
-    //printf("ALLOCATOR RIGHT BORDER EXCLUSIVE = 0x%p", (char *)cntxt2 + get_sorted_list_allocator_meta_size() + 1600);
-    
-    //
+    char *end;
 
-    //allocator_deinit(&cntxt2);
+    errno = 0;
+    unsigned long value = strtoul(argv[1], &end, 10);
+
+    if (argv[1][0] < '0' || argv[1][0] > '9' ||
+        end == argv[1] || *end != '\0' ||
+        errno == ERANGE || value == 0 || value > SIZE_MAX)
+    {
+        puts("Invalid size");
+        return 2;
+    }
+
+    size_t size = value;
     
+    const char *filename = argv[3];
+
+    allocator_context cntxt;
+    
+
+    int err = allocator_init(NULL, &cntxt, allocator_sorted_list_allocate, allocator_sorted_list_deallocate, size, mode);
+    if (err != 0) return err;
+
+    allocator_block string_block;
+    err = allocator_malloc(cntxt, sizeof("It works!"), &string_block);
+    if (err != 0 || string_block == NULL)
+    {
+        allocator_deinit(&cntxt);
+        return err != 0 ? err : 4;
+    }
+    strcpy(string_block, "It works!");
+
+    allocator_block primes_block;
+    err = allocate_prime_numbers(&primes_block, 25, cntxt);
+    if (err != 0)
+    {
+        allocator_free(cntxt, &string_block);
+        allocator_deinit(&cntxt);
+        return err;
+    }
+
+    DynamicArray array;
+    err = dynamic_array_init(&array, cntxt, 8);
+    if (err == 0)
+    {
+        err = execute_commands_from_file(&array, filename);
+        if (err == 0) err = dynamic_array_print_all(&array);
+
+        if (err == 0) err = allocator_dump(cntxt, block_dump_callback_demo);
+        
+        int deinit_err = dynamic_array_deinit(&array);
+        if (err == 0) err = deinit_err;
+    }
+
+    allocator_free(cntxt, &primes_block);
+    allocator_free(cntxt, &string_block);
     allocator_deinit(&cntxt);
-
+    if (err != 0) return err;
+    
     return 0;
 }
